@@ -1,0 +1,36 @@
+name: Open Code Review (DeepSeek)
+
+on:
+  workflow_call:
+    secrets:
+      DEEPSEEK_API_KEY:
+        required: true
+
+jobs:
+  review:
+    # Fork PRs never get repo secrets on the pull_request event in the CALLING repo —
+    # callers are responsible for their own fork-PR skip condition in their wrapper
+    # workflow; this reusable workflow doesn't have access to that context itself.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+
+    steps:
+      - uses: alibaba/open-code-review@e670b3b3f6b56ef63f4222148696e315268a26e2 # v1.8.0
+        with:
+          llm_url: https://api.deepseek.com
+          llm_auth_token: ${{ secrets.DEEPSEEK_API_KEY }}
+          llm_model: deepseek-chat
+          llm_use_anthropic: 'false'
+          sticky_summary: 'true'
+          incremental: 'true'
+
+      - name: Fail on any finding
+        run: |
+          count=$(jq '.comments | length' /tmp/ocr-result.json)
+          if [ "$count" -gt 0 ]; then
+            echo "::error::Open Code Review found $count issue(s) — see the posted PR comments."
+            exit 1
+          fi
+          echo "No issues found."
