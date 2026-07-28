@@ -12,6 +12,7 @@ jobs:
     # callers are responsible for their own fork-PR skip condition in their wrapper
     # workflow; this reusable workflow doesn't have access to that context itself.
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: write
