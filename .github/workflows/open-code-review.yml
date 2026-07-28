@@ -26,11 +26,156 @@ jobs:
           sticky_summary: 'true'
           incremental: 'true'
 
-      - name: Fail on any finding
-        run: |
-          count=$(jq '.comments | length' /tmp/ocr-result.json)
-          if [ "$count" -gt 0 ]; then
-            echo "::error::Open Code Review found $count issue(s) — see the posted PR comments."
-            exit 1
-          fi
-          echo "No issues found."
+      # DIY-95: a human can suppress a specific finding, for this PR only, by
+      # replying "/ocr-accept" or "/ocr-defer TICKET-123" on that finding's
+      # thread. We can't correlate replies to findings via OCR's own
+      # "<!-- ocr-<runId>-<runAttempt>-<randomHex> -->" comment marker — that
+      # hash is `crypto.randomBytes`, salted per run/per comment on purpose
+      # (see post-review-comments.js), so it changes on every rerun even for
+      # the identical finding. Instead we derive our own stable key from
+      # finding.path + finding.content (not line numbers, which drift) and
+      # match it back to a posted thread by substring, since OCR renders
+      # content into the comment body near-verbatim. Nothing is persisted
+      # outside the PR's own comment thread — a fresh PR touching similar
+      # code starts with no suppression history.
+      - name: Fail on unsuppressed findings
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const crypto = require('crypto');
+
+            const AUTHORIZED_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR'];
+            const ACCEPT_RE = /^\/ocr-accept\b/;
+            const DEFER_RE = /^\/ocr-defer\s+(\S+)/;
+
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const prNumber = context.issue.number;
+
+            function stableKey(finding) {
+              return crypto
+                .createHash('sha256')
+                .update(`${finding.path}\n${(finding.content || '').trim()}`)
+                .digest('hex')
+                .slice(0, 16);
+            }
+
+            function findSuppressingReply(replies) {
+              // Scan in order, keep the LAST reply that is both authorized and
+              // a recognized suppression command — a later reply (e.g. a
+              // follow-up correction) should win over an earlier one.
+              let winner = null;
+              for (const reply of replies) {
+                if (!AUTHORIZED_ASSOCIATIONS.includes(reply.author_association)) continue;
+                const body = (reply.body || '').trim();
+                if (ACCEPT_RE.test(body)) {
+                  winner = { kind: 'accept', by: reply.user && reply.user.login, ticket: null };
+                } else if (DEFER_RE.test(body)) {
+                  const m = body.match(DEFER_RE);
+                  winner = { kind: 'defer', by: reply.user && reply.user.login, ticket: m[1] };
+                }
+              }
+              return winner;
+            }
+
+            function renderSummaryTable(rows) {
+              core.summary.addHeading('Open Code Review — findings', 2);
+              const header = [
+                { data: 'Path', header: true },
+                { data: 'Lines', header: true },
+                { data: 'Severity', header: true },
+                { data: 'Disposition', header: true },
+              ];
+              const tableRows = rows.map((r) => [
+                r.path,
+                r.lines,
+                r.severity || '—',
+                r.disposition,
+              ]);
+              core.summary.addTable([header, ...tableRows]);
+            }
+
+            const raw = fs.readFileSync('/tmp/ocr-result.json', 'utf8');
+            const result = JSON.parse(raw);
+            const findings = result.comments || [];
+
+            if (findings.length === 0) {
+              core.info('No issues found.');
+              core.summary.addHeading('Open Code Review — findings', 2);
+              core.summary.addRaw('No findings.');
+              await core.summary.write();
+              return;
+            }
+
+            // Fetch and group all PR review comments into threads (root +
+            // replies) so we can look for a suppression command in each
+            // finding's thread.
+            const allComments = await github.paginate(github.rest.pulls.listReviewComments, {
+              owner,
+              repo,
+              pull_number: prNumber,
+              per_page: 100,
+            });
+
+            const roots = allComments.filter((c) => !c.in_reply_to_id);
+            const repliesByRoot = new Map();
+            for (const c of allComments) {
+              if (!c.in_reply_to_id) continue;
+              if (!repliesByRoot.has(c.in_reply_to_id)) repliesByRoot.set(c.in_reply_to_id, []);
+              repliesByRoot.get(c.in_reply_to_id).push(c);
+            }
+
+            const active = [];
+            const suppressed = [];
+            const summaryRows = [];
+
+            for (const finding of findings) {
+              const key = stableKey(finding);
+              const content = (finding.content || '').trim();
+              const lines =
+                finding.start_line && finding.end_line && finding.start_line !== finding.end_line
+                  ? `L${finding.start_line}-L${finding.end_line}`
+                  : `L${finding.end_line || finding.start_line || '?'}`;
+
+              const root = roots.find(
+                (r) => r.path === finding.path && content && (r.body || '').includes(content)
+              );
+
+              let disposition = 'active';
+              let suppression = null;
+              if (root) {
+                const replies = repliesByRoot.get(root.id) || [];
+                suppression = findSuppressingReply(replies);
+              }
+
+              if (suppression) {
+                disposition =
+                  suppression.kind === 'accept'
+                    ? `suppressed (accepted by @${suppression.by})`
+                    : `suppressed (deferred to ${suppression.ticket} by @${suppression.by})`;
+                suppressed.push({ finding, key, suppression });
+              } else {
+                active.push({ finding, key });
+              }
+
+              summaryRows.push({
+                path: finding.path,
+                lines,
+                severity: finding.severity,
+                disposition,
+              });
+            }
+
+            renderSummaryTable(summaryRows);
+            await core.summary.write();
+
+            if (active.length > 0) {
+              const list = active
+                .map((a) => `- ${a.finding.path} (${a.key}): ${(a.finding.content || '').split('\n')[0]}`)
+                .join('\n');
+              core.setFailed(
+                `Open Code Review found ${active.length} unsuppressed issue(s) — see the posted PR comments.\n${list}`
+              );
+            } else {
+              core.info(`All ${findings.length} finding(s) suppressed or none found; gate passes.`);
+            }
